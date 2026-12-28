@@ -48,22 +48,18 @@ async def lifespan(app: FastAPI):
 async def index(request: Request):
     """Render the default template."""
     # User session setup
-    agent = request.app.state.agent
     session = request.session
+    agent = await ensure_agent_session(request)
 
     # check if token and user info is still valid
-    if "uuid" in session:
-        user_id_token = agent.get_user_id_token(session["uuid"])
-        if user_id_token:
-            if session.get("user_info") and not get_user_info(
-                user_id_token, request.app.state.client_id
-            ):
-                await logout_google(request)
-        elif not user_id_token and "user_info" in session:
-            await logout_google(request)
-
-    if "uuid" not in session or not agent.user_session_exist(session["uuid"]):
-        await agent.user_session_create(session)
+    user_id_token = agent.get_user_id_token(session["uuid"])
+    if (
+        user_id_token
+        and session.get("user_info")
+        and not get_user_info(user_id_token, request.app.state.client_id)
+    ):
+        await logout_google(request)
+        agent = await ensure_agent_session(request)
 
     return templates.TemplateResponse(
         "index.html",
@@ -100,10 +96,10 @@ async def login_google(
 
     session = request.session
     user_info = get_user_info(str(user_id_token), client_id)
-    session["user_info"] = user_info
 
     # create new request session
-    agent = request.app.state.agent
+    agent = await ensure_agent_session(request)
+    session["user_info"] = user_info
     agent.set_user_session_header(session["uuid"], str(user_id_token))
     print("Logged in to Google.")
 
@@ -148,15 +144,16 @@ async def chat_handler(request: Request, prompt: str = Body(embed=True)):
         raise HTTPException(
             status_code=400, detail="Error: Invoke index handler before start chatting"
         )
+    agent = await ensure_agent_session(request)
 
     # Add user message to chat history
     request.session["history"].append({"type": "human", "data": {"content": prompt}})
-    agent = request.app.state.agent
     response = await agent.user_session_invoke(request.session["uuid"], prompt)
-    output = response.get("output")
+    output = response["output"]
     confirmation = response.get("confirmation")
     trace = response.get("trace")
     request.session["history"].append({"type": "ai", "data": {"content": output}})
+    raise_if_error(response)
     # Return assistant response
     if confirmation:
         return json.dumps(
@@ -176,6 +173,33 @@ async def chat_handler(request: Request, prompt: str = Body(embed=True)):
         )
 
 
+async def ensure_agent_session(request: Request) -> Agent:
+    """
+    Returns the agent, with a session for the user's session cookie.
+
+    Agent sessions are kept in memory, so they are lost when the server
+    restarts, while the session cookie isn't. The agent session is then
+    re-created from the chat history. The user's ID token is lost too, so a
+    user who was signed in is signed out, but keeps the chat history.
+    """
+    agent = request.app.state.agent
+    session = request.session
+    if "uuid" not in session or not agent.user_session_ready(session["uuid"]):
+        await agent.user_session_create(session)
+    if "user_info" in session and not agent.get_user_id_token(session["uuid"]):
+        del session["user_info"]
+    return agent
+
+
+def raise_if_error(response: dict[str, Any]):
+    """
+    Raises an HTTP error if the agent failed. Call it after adding the error to
+    the chat history: the session cookie is still saved with the error response.
+    """
+    if response.get("error"):
+        raise HTTPException(status_code=500, detail=response.get("output"))
+
+
 async def __booking_handler(request: Request, is_confirmed: bool):
     """Common booking handler for flight confirmation and decline"""
     # Note in the history, that the ticket was not booked.
@@ -185,7 +209,7 @@ async def __booking_handler(request: Request, is_confirmed: bool):
         raise HTTPException(
             status_code=400, detail="Error: Invoke index handler before start chatting"
         )
-    agent = request.app.state.agent
+    agent = await ensure_agent_session(request)
     uuid = request.session["uuid"]
 
     # Determine the correct agent action and user message based on confirmation
@@ -208,6 +232,7 @@ async def __booking_handler(request: Request, is_confirmed: bool):
             {"type": "ai", "data": {"content": output}},
         ]
     )
+    raise_if_error(response)
     return output
 
 
@@ -224,18 +249,14 @@ async def decline_flight(request: Request):
 
 
 @routes.post("/reset")
-def reset(request: Request):
+async def reset(request: Request):
     """Reset user session"""
 
     if "uuid" not in request.session:
         raise HTTPException(status_code=400, detail="No session to reset.")
 
-    uuid = request.session["uuid"]
-    agent = request.app.state.agent
-    if not agent.user_session_exist(uuid):
-        raise HTTPException(status_code=500, detail="Current user session not found")
-
-    agent.user_session_reset(request.session, uuid)
+    agent = await ensure_agent_session(request)
+    agent.user_session_reset(request.session, request.session["uuid"])
 
 
 def get_user_info(user_id_token: str, client_id: str) -> dict[str, str]:
